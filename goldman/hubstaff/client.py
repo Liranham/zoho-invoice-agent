@@ -36,6 +36,15 @@ class HubstaffConfigError(RuntimeError):
     pass
 
 
+class HubstaffPaginationError(RuntimeError):
+    """Raised when a paged endpoint exceeds its page cap.
+
+    We raise rather than return what we have: a truncated payment list read
+    as complete would understate payroll, and understated money is worse
+    than a loud failure.
+    """
+
+
 def _load_persisted_pat() -> Optional[str]:
     """Read the latest rolling refresh token from goldman.hubstaff_tokens."""
     try:
@@ -245,25 +254,53 @@ class HubstaffClient:
         self, *, start: str, stop: str,
         org_id: Optional[str] = None,
         only_complete: bool = True,
+        max_pages: int = 50,
     ) -> list:
-        """Fetch every team-payment record in the window, with per-recipient
-        details flattened so each item is one (user_id, amount, currency)
-        payment. Filters out incomplete payments by default.
+        """Team payments whose period ends within [start, stop] inclusive,
+        with per-recipient `details[]` flattened so each item is one
+        (user_id, amount, currency) payment.
 
-        Per-recipient details come from the payment's `details[]` array.
+        !! The server ignores every date parameter. Verified live against
+        org 267885 on 2026-08-11: `date[start]`/`date[stop]` (what we used
+        to send), `start_date`/`stop_date`, and no params at all each
+        returned a byte-identical first page spanning 2023-06-15 →
+        2026-04-30. So the window is applied HERE, client-side, on
+        `stop_date`. Sending the params anyway is harmless and costs
+        nothing if Hubstaff ever starts honouring them.
+
+        Because the filter is client-side we do walk the whole history —
+        measured 2026-08-11 at 110 payments over 2 pages (~12s), since
+        `page_limit` counts payments, not detail rows. That's fine for a
+        daily scheduler. `max_pages` is a runaway guard, not a page budget:
+        hitting it RAISES rather than returning a short list, because a
+        truncated payment list read as complete understates payroll.
+
+        Rows carry `payment_complete` (parent AND detail must both be
+        complete). `only_complete=True` filters to those; pass False to see
+        pending payments, which mean something different from no payments
+        at all. Transport errors propagate — a failed fetch must never be
+        mistaken for an empty period.
         """
         oid = str(org_id or self.org_id)
         params = {"date[start]": start, "date[stop]": stop, "page_limit": 100}
         out: list = []
+        pages = 0
         while True:
             data = self._get(
                 f"/organizations/{oid}/team_payments", params,
             )
+            pages += 1
             for p in data.get("team_payments", []) or []:
-                if only_complete and not p.get("payment_complete"):
+                # Client-side window. A payment with no stop_date can't be
+                # placed in time — keep it rather than silently dropping
+                # money; the caller's own period match will sort it out.
+                p_stop = p.get("stop_date")
+                if p_stop and not (start <= p_stop <= stop):
                     continue
+                parent_complete = bool(p.get("payment_complete"))
                 for d in p.get("details", []) or []:
-                    if only_complete and not d.get("payment_complete"):
+                    complete = parent_complete and bool(d.get("payment_complete"))
+                    if only_complete and not complete:
                         continue
                     try:
                         amount = float(d.get("amount") or 0)
@@ -274,19 +311,27 @@ class HubstaffClient:
                         "payment_source": p.get("payment_source"),
                         "gateway":        p.get("payment_gateway"),
                         "start_date":     p.get("start_date"),
-                        "stop_date":      p.get("stop_date"),
+                        "stop_date":      p_stop,
                         "user_id":        d.get("user_id"),
                         "amount":         amount,
                         "currency":       d.get("currency") or p.get("currency") or "USD",
                         "tracked":        d.get("tracked", 0),
                         "pay_rate":       d.get("pay_rate"),
                         "payment_type":   d.get("payment_type"),
+                        "payment_complete": complete,
                         "note":           p.get("note") or "",
                     })
             pagination = data.get("pagination") or {}
             next_id = pagination.get("next_page_start_id")
             if not next_id:
                 break
+            if pages >= max_pages:
+                raise HubstaffPaginationError(
+                    f"team_payments still had pages after {max_pages} "
+                    f"({pages * 100}+ payments). Refusing to return a "
+                    f"truncated list — raise max_pages once you've checked "
+                    f"this isn't a pagination loop."
+                )
             params["page_start_id"] = next_id
         return out
 

@@ -301,31 +301,113 @@ def _hubstaff_actual_payments(start: date, stop: date) -> list:
     """Pull the AUTHORITATIVE per-recipient payment records from Hubstaff's
     own team_payments endpoint. This is Hubstaff's own record of what got
     paid (gateway, completion status, currency, recipient) — far cleaner
-    than parsing Wise emails."""
+    than parsing Wise emails.
+
+    Returns pending payments too, each tagged with `payment_complete`, so
+    the caller can tell "paid but not settled" from "nothing here".
+
+    ERRORS PROPAGATE ON PURPOSE. This used to swallow every exception and
+    return [], which made a failed API call look exactly like a period
+    nobody had been paid for — and on 2026-06-16..30 that got written to
+    the database as actual_amount 0.00 against a real $3,083.23 of
+    payments. A broken probe is not a measurement of zero.
+    """
     from goldman.hubstaff.client import HubstaffClient
-    try:
-        client = HubstaffClient()
-    except Exception:
-        return []
-    try:
-        return client.team_payments(
-            start=start.isoformat(), stop=stop.isoformat(),
-            only_complete=True,
-        )
-    except Exception:
-        return []
+    client = HubstaffClient()
+    return client.team_payments(
+        start=start.isoformat(), stop=stop.isoformat(),
+        only_complete=False,
+    )
+
+
+def _stored_member_rates(conn, entity_id) -> dict:
+    """{hubstaff_user_id: MemberRate} for an entity, keyed for lookup."""
+    from goldman.hubstaff.rates import MemberRateRepository
+    return {r.hubstaff_user_id: r
+            for r in MemberRateRepository(conn).list_for_entity(entity_id)}
+
+
+# A period reconciled more than this many days after it closed is a
+# back-fill. Its rates are history, not news — see _rate_drift_block.
+# Reconciliation normally fires ~10 days after a period stops, so 30 leaves
+# plenty of room for a late or catch-up tick without treating a months-old
+# backfill as current.
+STALE_PERIOD_DAYS = 30
+
+
+def _rate_drift_block(drifts, *, stale: bool = False) -> list:
+    """The plain-English 'Hubstaff pays X, I have Y' section.
+
+    `stale` marks a back-dated period. Reconciling June against today's
+    rate table finds a difference whenever a raise landed in between — the
+    difference is real but the CURRENT rate is the right one, so offering
+    to overwrite it would quietly undo the raise. Report, don't offer.
+    """
+    lines = ["📈 *Pay-rate change detected* — Hubstaff paid a different rate "
+             "than I have on file:"]
+    for d in drifts:
+        observed = f"${d.observed_rate:.2f}/h"
+        if len(d.observed_rates) > 1:
+            observed += (" (also saw " +
+                         ", ".join(f"${r:.2f}/h" for r in d.observed_rates
+                                   if r != d.observed_rate) +
+                         " in the same period)")
+        paid = "paid" if stale else "pays"
+        if d.stored_rate is None:
+            suffix = ("" if stale else " — want me to save it?")
+            lines.append(f"  • {d.name}: Hubstaff {paid} {observed}, I have "
+                         f"nothing on file{suffix}")
+        elif d.stored_unit != "hour":
+            lines.append(f"  • {d.name}: Hubstaff {paid} {observed}, but I have "
+                         f"a ${d.stored_rate:,.2f} per-{d.stored_unit} rate on "
+                         f"file — those can't be compared. Which is right?")
+        else:
+            suffix = ("" if stale else " — rate changed, want me to update?")
+            lines.append(f"  • {d.name}: Hubstaff {paid} {observed}, I have "
+                         f"${d.stored_rate:.2f}/h{suffix}")
+    if stale:
+        lines.append("  This period closed a while ago, so these are most "
+                     "likely rates that have changed SINCE — the rate I have "
+                     "on file now is probably the right one. I'm not offering "
+                     "to overwrite it; that would undo a raise.")
+        return lines
+    updatable = [d for d in drifts if d.stored_unit in (None, "hour")]
+    if updatable:
+        offer = ", ".join(f"{d.name} → ${d.observed_rate:.2f}/h"
+                          for d in updatable)
+        lines.append(f"  Say \"update rates\" and I'll run set_member_rate for "
+                     f"{offer}. I haven't changed anything on my own.")
+    return lines
+
+
+def _adjustments_block(adjustments, names) -> list:
+    """One-off bonuses / corrections — real money, but never predictable."""
+    total = round(sum(a["amount"] for a in adjustments), 2)
+    lines = [f"💵 *One-off bonuses / adjustments* — ${total:,.2f} across "
+             f"{len(adjustments)} payment(s). Hubstaff logs these with no pay "
+             f"rate, so they can't be predicted and they are NOT a rate problem:"]
+    for a in sorted(adjustments, key=lambda x: -x["amount"]):
+        uid = a.get("user_id")
+        lines.append(f"  • {names.get(uid, f'user_{uid}'):28} ${a['amount']:>8,.2f}")
+    return lines
 
 
 def action_payroll_reconciliation(conn, reminder, today: date) -> str:
     """Compare the most recent unreconciled prediction against Hubstaff's
     own record of completed team payments. Hubstaff is the SOURCE OF TRUTH
     for what got paid (it tracks the Wise gateway calls itself), so no
-    email parsing is needed."""
+    email parsing is needed.
+
+    Hubstaff also reports the pay_rate it used per recipient, so this is where
+    a raise entered in the Hubstaff dashboard gets caught — named explicitly
+    instead of showing up as an unexplained dollar gap.
+    """
     # 1. Find the unreconciled prediction whose period ended most recently.
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, period_start, period_stop, total_amount, currency
+            SELECT id, entity_id, period_start, period_stop,
+                   total_amount, currency
             FROM goldman.payroll_predictions
             WHERE reconciled_at IS NULL
               AND period_stop <= %s
@@ -342,18 +424,68 @@ def action_payroll_reconciliation(conn, reminder, today: date) -> str:
             f"Either the payroll reminder didn't fire (so no prediction "
             f"was saved) or everything's already reconciled."
         )
-    pred_id, p_start, p_stop, p_total, p_curr = row
+    pred_id, entity_id, p_start, p_stop, p_total, p_curr = row
     p_total = float(p_total)
 
-    # 2. Pull Hubstaff's completed payments whose period overlaps the
-    # predicted one. Liran pays a few days after period stop, so we look
-    # at Hubstaff payment records whose stop_date is within [p_stop, today].
-    payments = _hubstaff_actual_payments(p_stop, today)
+    # 2. Pull Hubstaff's payments whose period overlaps the predicted one.
+    # Liran pays a few days after period stop, so we look at Hubstaff payment
+    # records whose stop_date is within [p_stop, today].
+    #
+    # A fetch failure must NOT be reconciled. Reporting an unreachable API as
+    # "$0 paid" is what closed 2026-06-16..30 with a fictitious -$3,083.11
+    # gap while the money was sitting in Hubstaff the whole time.
+    try:
+        payments = _hubstaff_actual_payments(p_stop, today)
+    except Exception as e:
+        return (
+            f"🚨 *Reconciliation could not run — {reminder.name}*\n"
+            f"Period **{p_start.isoformat()} → {p_stop.isoformat()}**\n"
+            f"I couldn't read Hubstaff's payment records: `{e}`\n\n"
+            f"*Not reconciled* — I've left the period open and written "
+            f"nothing, so the next run will do the real comparison. "
+            f"I am NOT saying the team went unpaid; I'm saying I couldn't "
+            f"check."
+        )
     # Keep only the payments whose Hubstaff `stop_date` equals our predicted
     # period stop — that ties each actual payment to the exact period we
     # predicted (so we don't double-count or pull in an unrelated payment).
-    matching = [p for p in payments
-                 if (p.get("stop_date") or "") == p_stop.isoformat()]
+    for_period = [p for p in payments
+                   if (p.get("stop_date") or "") == p_stop.isoformat()]
+    # `payment_complete` is always set by the client; a row without it can
+    # only be hand-built, and dropping it would hide real money.
+    matching = [p for p in for_period if p.get("payment_complete", True)]
+    pending = [p for p in for_period if not p.get("payment_complete", True)]
+
+    # 2b. Zero completed payments is MISSING DATA, not $0 paid. Leave the
+    # prediction row untouched and open so a later run reconciles it for real.
+    if not matching:
+        lines = [
+            f"⏳ *Reconciliation deferred — {reminder.name}*",
+            f"Period **{p_start.isoformat()} → {p_stop.isoformat()}**",
+            f"Predicted: **${p_total:,.2f} {p_curr}**",
+        ]
+        if pending:
+            pending_total = round(sum(p["amount"] for p in pending), 2)
+            lines.append(
+                f"Hubstaff has **${pending_total:,.2f}** across "
+                f"{len(pending)} payment(s) for this period, but they are "
+                f"not marked complete yet — the money looks like it's on "
+                f"its way, just not settled."
+            )
+        else:
+            lines.append(
+                "Hubstaff has no payment records at all for this period yet. "
+                "Either the payments haven't been pushed, or they were paid "
+                "outside Hubstaff, or the period dates don't line up."
+            )
+        lines.append("")
+        lines.append(
+            "*Not reconciled* — I've deliberately written nothing and left "
+            "the period open, so this gets compared properly once the "
+            "payments land. I have NOT recorded $0 paid."
+        )
+        return "\n".join(lines)
+
     actual_total = round(sum(p["amount"] for p in matching), 2)
     delta = round(actual_total - p_total, 2)
     tolerance = max(5.00, p_total * 0.005)  # ±$5 or ±0.5%
@@ -385,12 +517,50 @@ def action_payroll_reconciliation(conn, reminder, today: date) -> str:
         else:
             rec["actual"] += p["amount"]
 
-    # 4. Persist the reconciliation result.
+    # 4. Explain the delta rather than just reporting it.
+    #    (a) one-off adjustments — real money, but inherently unpredictable;
+    #    (b) pay-rate changes made in the Hubstaff dashboard.
+    from goldman.hubstaff.rates import detect_rate_drift, split_adjustments
+    names = {line["user_id"]: line.get("name", f"user_{line['user_id']}")
+             for line in breakdown if line.get("user_id") is not None}
+    _regular, adjustments = split_adjustments(matching)
+    adjustments_total = round(sum(a["amount"] for a in adjustments), 2)
+    try:
+        stored_rates = _stored_member_rates(conn, entity_id)
+        drifts = detect_rate_drift(matching, stored_rates, names)
+    except Exception:
+        # A rate-table hiccup must never sink the money reconciliation.
+        drifts = []
+    rate_change_impact = 0.0
+    for d in drifts:
+        if d.stored_rate is not None and d.stored_unit == "hour":
+            hours = d.tracked_seconds / 3600.0
+            rate_change_impact += hours * float(d.observed_rate - d.stored_rate)
+    rate_change_impact = round(rate_change_impact, 2)
+    # Back-dated periods get reported but never offered as a rate update —
+    # the on-file rate may have moved on since, and overwriting it with a
+    # months-old rate would quietly undo a raise.
+    stale_period = (today - p_stop).days > STALE_PERIOD_DAYS
+    unexplained = round(delta - adjustments_total - rate_change_impact, 2)
+    if unexplained == 0:
+        unexplained = 0.0  # kill the "-0.00" that float math leaves behind
+
+    # 5. Persist the reconciliation result.
     note = (
         f"Hubstaff team_payments for period_stop={p_stop.isoformat()}: "
         f"{len(matching)} records summing ${actual_total:,.2f} vs predicted "
         f"${p_total:,.2f}; delta ${delta:+,.2f}."
     )
+    if adjustments:
+        note += (f" One-off adjustments ${adjustments_total:,.2f} "
+                 f"({len(adjustments)} rows).")
+    if drifts:
+        note += (" Pay-rate drift: " +
+                 "; ".join(
+                     f"{d.name} Hubstaff {d.observed_rate}/h vs on-file "
+                     f"{'none' if d.stored_rate is None else d.stored_rate}"
+                     for d in drifts) +
+                 f". Rate-change impact ${rate_change_impact:,.2f}.")
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -405,19 +575,37 @@ def action_payroll_reconciliation(conn, reminder, today: date) -> str:
         )
     conn.commit()
 
-    # 5. Build the user-facing message — only loud when there IS a gap.
-    if abs(delta) <= tolerance and matching:
-        return (
-            f"✅ *Reconciliation clean — {reminder.name}*\n"
-            f"Period **{p_start.isoformat()} → {p_stop.isoformat()}**\n"
-            f"Predicted: **${p_total:,.2f} {p_curr}**\n"
-            f"Hubstaff records: **${actual_total:,.2f} {p_curr}** "
-            f"across {len(matching)} completed payments\n"
-            f"Delta: ${delta:+,.2f} — within ±${tolerance:,.2f} tolerance. "
-            f"Nothing to do."
-        )
+    # 6. Build the user-facing message — only loud when there IS a gap, or
+    #    when a pay rate moved (which is loud even if the money still fits).
+    if abs(delta) <= tolerance:
+        if not drifts:
+            return (
+                f"✅ *Reconciliation clean — {reminder.name}*\n"
+                f"Period **{p_start.isoformat()} → {p_stop.isoformat()}**\n"
+                f"Predicted: **${p_total:,.2f} {p_curr}**\n"
+                f"Hubstaff records: **${actual_total:,.2f} {p_curr}** "
+                f"across {len(matching)} completed payments\n"
+                f"Delta: ${delta:+,.2f} — within ±${tolerance:,.2f} tolerance. "
+                f"Nothing to do."
+            )
+        # Money's fine, but a rate moved — catch it now, not next period.
+        lines = [
+            f"📈 *Payroll money reconciles, but a rate moved — {reminder.name}*",
+            f"Period **{p_start.isoformat()} → {p_stop.isoformat()}**",
+            f"Predicted **${p_total:,.2f} {p_curr}**, Hubstaff paid "
+            f"**${actual_total:,.2f} {p_curr}** (delta ${delta:+,.2f}, within "
+            f"±${tolerance:,.2f}) — nothing missing. But my next prediction "
+            f"would be wrong:",
+            "",
+        ]
+        lines.extend(_rate_drift_block(drifts, stale=stale_period))
+        if adjustments:
+            lines.append("")
+            lines.extend(_adjustments_block(adjustments, names))
+        return "\n".join(lines)
 
-    # Either mismatch OR no payments found at all.
+    # A genuine mismatch: we have completed payments, they just don't add up.
+    # ("no payments at all" already returned above as deferred, not as a gap.)
     lines = [
         f"⚠️ *Reconciliation MISMATCH — {reminder.name}*",
         f"Period **{p_start.isoformat()} → {p_stop.isoformat()}**",
@@ -426,27 +614,49 @@ def action_payroll_reconciliation(conn, reminder, today: date) -> str:
         f"({len(matching)} completed payments)",
         f"Delta: **${delta:+,.2f}** — outside ±${tolerance:,.2f} tolerance.",
     ]
-    if not matching:
+    if pending:
+        lines.append(
+            f"_Plus ${sum(p['amount'] for p in pending):,.2f} across "
+            f"{len(pending)} payment(s) not yet marked complete — not "
+            f"counted above._"
+        )
+
+    # Attribute the gap before dumping numbers on Liran.
+    if drifts or adjustments:
         lines.append("")
-        lines.append("⚠️ No completed Hubstaff payments tagged to this period. "
-                     "Either the payments haven't been pushed yet, were paid "
-                     "outside Hubstaff (rate-only Wise transfer), or the "
-                     "period dates don't match what Hubstaff has on file.")
-    else:
+        lines.append("*Where the gap comes from:*")
+        if drifts:
+            lines.append(f"  • Pay-rate changes: **${rate_change_impact:+,.2f}**")
+        if adjustments:
+            lines.append(f"  • One-off bonuses / adjustments: "
+                         f"**${adjustments_total:+,.2f}**")
+        lines.append(f"  • Still unexplained: **${unexplained:,.2f}**")
+    if drifts:
         lines.append("")
-        lines.append("Per-VA breakdown:")
-        rows = sorted(predicted_by_user.values(),
-                       key=lambda r: -abs(r["actual"] - r["predicted"]))
-        for r in rows[:15]:
-            d = r["actual"] - r["predicted"]
-            flag = "✅" if abs(d) <= 1 else "⚠️"
-            lines.append(
-                f"  {flag} {r['name']:28} predicted ${r['predicted']:>8,.2f}  "
-                f"actual ${r['actual']:>8,.2f}  delta ${d:+,.2f}"
-            )
+        lines.extend(_rate_drift_block(drifts, stale=stale_period))
+    if adjustments:
+        lines.append("")
+        lines.extend(_adjustments_block(adjustments, names))
+
     lines.append("")
-    lines.append("Please investigate. Common causes: a VA missed payment, "
-                  "rate changed mid-period, FX adjustment on the Wise transfer.")
+    lines.append("Per-VA breakdown:")
+    rows = sorted(predicted_by_user.values(),
+                   key=lambda r: -abs(r["actual"] - r["predicted"]))
+    for r in rows[:15]:
+        d = r["actual"] - r["predicted"]
+        flag = "✅" if abs(d) <= 1 else "⚠️"
+        lines.append(
+            f"  {flag} {r['name']:28} predicted ${r['predicted']:>8,.2f}  "
+            f"actual ${r['actual']:>8,.2f}  delta ${d:+,.2f}"
+        )
+    lines.append("")
+    if abs(unexplained) <= tolerance and (drifts or adjustments):
+        lines.append("The rate changes and one-off payments above account for "
+                     "the whole gap — no missing money.")
+    else:
+        lines.append("Please investigate. Common causes: a VA missed payment, "
+                      "rate changed mid-period, FX adjustment on the Wise "
+                      "transfer.")
     return "\n".join(lines)
 
 

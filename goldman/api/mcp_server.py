@@ -478,8 +478,10 @@ TOOLS = [
         "name": "set_member_rate",
         "description": (
             "Save a contractor's pay rate in Goldman's memory (Hubstaff "
-            "doesn't expose rates over the API). Use whenever the user "
-            "says 'Raquel's rate is $7.50/hour' or similar."
+            "only reports a rate after a period has been paid, so it can't "
+            "be read up front). Use whenever the user says 'Raquel's rate "
+            "is $7.50/hour' or similar, or to confirm a rate change that "
+            "payroll reconciliation detected in Hubstaff."
         ),
         "inputSchema": {
             "type": "object",

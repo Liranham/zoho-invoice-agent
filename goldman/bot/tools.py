@@ -405,11 +405,13 @@ TOOL_SCHEMAS = [
         },
     },
     # ---- Phase 10: Hubstaff (Pacific Edge contractor payroll) ----
-    # Hubstaff API doesn't expose per-member pay rates on the standard
-    # read scope, so Goldman keeps them in goldman.hubstaff_member_rates.
-    # Liran says 'Set Raquel Uy's rate to $7.50/hour' → set_member_rate
-    # writes a row. Then payroll_summary reads the rates + tracked hours
-    # to compute the period's payout.
+    # Hubstaff only reports a pay rate AFTER a period is paid (in
+    # team_payments details[]), so Goldman can't read a rate up front and
+    # keeps them in goldman.hubstaff_member_rates instead. Liran says
+    # 'Set Raquel Uy's rate to $7.50/hour' → set_member_rate writes a row.
+    # Then payroll_summary reads the rates + tracked hours to compute the
+    # period's payout, and payroll reconciliation checks the stored rate
+    # back against the rate Hubstaff actually paid.
     {
         "name": "list_team_members",
         "description": (
@@ -442,8 +444,11 @@ TOOL_SCHEMAS = [
         "name": "set_member_rate",
         "description": (
             "Save a contractor's pay rate to Goldman's memory so payroll "
-            "can be computed. Hubstaff doesn't expose rates over the API, "
-            "so this is how Liran tells Goldman 'Raquel's rate is $7.50/h'."
+            "can be computed. Hubstaff only reveals a rate after a period "
+            "has been paid (in team_payments), so this is how Liran tells "
+            "Goldman the rate up front — 'Raquel's rate is $7.50/h'. Also "
+            "use it to accept a rate change that payroll reconciliation "
+            "spotted in Hubstaff, once Liran confirms."
         ),
         "input_schema": {
             "type": "object",
