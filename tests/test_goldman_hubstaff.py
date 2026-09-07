@@ -111,3 +111,85 @@ def test_payroll_summary_computes_total_with_rate(monkeypatch):
         )
     assert "75.00" in out  # 10h × $7.50
     assert "GRAND TOTAL" in out
+
+
+# --- Pagination: payroll must never be computed from a partial fetch. -------
+#
+# Regression for the 2026-09-07 underpayment bug: daily_activities read the
+# cursor as `next_id`, but Hubstaff v2 returns `next_page_start_id`. The
+# cursor was therefore always None and every fetch stopped after one page of
+# 500 rows. A full month of August came back as 624h instead of 955h -- a
+# third of payroll missing, and one contractor absent from the results
+# entirely because she only started working inside the dropped tail.
+
+def _client_with_pages(pages):
+    """Build a HubstaffClient whose _get replays `pages` in order."""
+    from goldman.hubstaff.client import HubstaffClient
+    c = HubstaffClient(pat="stub", org_id="267885")
+    calls = []
+
+    def fake_get(path, params=None):
+        calls.append(dict(params or {}))
+        return pages[len(calls) - 1]
+
+    c._get = fake_get
+    return c, calls
+
+
+def _page(rows, next_id=None):
+    return {
+        "daily_activities": rows,
+        "pagination": {"next_page_start_id": next_id} if next_id else {},
+    }
+
+
+def test_daily_activities_follows_next_page_start_id():
+    """Three pages must all be returned, not just the first."""
+    p1 = _page([{"user_id": 1, "tracked": 3600, "date": "2026-08-01"}], next_id=111)
+    p2 = _page([{"user_id": 1, "tracked": 3600, "date": "2026-08-02"}], next_id=222)
+    p3 = _page([{"user_id": 1, "tracked": 3600, "date": "2026-08-03"}])
+    c, calls = _client_with_pages([p1, p2, p3])
+
+    rows = c.daily_activities(start="2026-08-01", stop="2026-08-31")
+
+    assert len(rows) == 3, "pagination stopped early -- payroll would be short"
+    assert calls[1]["page_start_id"] == 111
+    assert calls[2]["page_start_id"] == 222
+
+
+def test_daily_activities_ignores_legacy_next_id_key():
+    """`next_id` is not the v2 cursor; it must not be treated as one."""
+    p1 = {"daily_activities": [{"user_id": 1, "tracked": 3600}],
+          "pagination": {"next_id": 999}}
+    c, calls = _client_with_pages([p1])
+
+    rows = c.daily_activities(start="2026-08-01", stop="2026-08-31")
+
+    assert len(rows) == 1
+    assert len(calls) == 1, "followed a cursor key Hubstaff does not send"
+
+
+def test_daily_activities_continues_past_a_short_page():
+    """A page shorter than page_limit can still be followed by more.
+
+    The old code also broke on `len(rows) < page_limit`, which threw away
+    every row after the first non-full page.
+    """
+    p1 = _page([{"user_id": 1, "tracked": 3600}], next_id=111)   # 1 row << 500
+    p2 = _page([{"user_id": 2, "tracked": 7200}])
+    c, _ = _client_with_pages([p1, p2])
+
+    rows = c.daily_activities(start="2026-08-01", stop="2026-08-31")
+
+    assert len(rows) == 2, "a short page must not end pagination"
+
+
+def test_daily_activities_raises_rather_than_truncating():
+    """Hitting the page ceiling must fail loudly, never return partial data."""
+    from goldman.hubstaff.client import HubstaffClient, HubstaffPaginationError
+    endless = [_page([{"user_id": 1, "tracked": 60}], next_id=n + 1)
+               for n in range(HubstaffClient.MAX_PAGES + 5)]
+    c, _ = _client_with_pages(endless)
+
+    with pytest.raises(HubstaffPaginationError):
+        c.daily_activities(start="2026-01-01", stop="2026-12-31")

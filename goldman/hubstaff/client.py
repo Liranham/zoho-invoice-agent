@@ -36,6 +36,15 @@ class HubstaffConfigError(RuntimeError):
     pass
 
 
+class HubstaffPaginationError(RuntimeError):
+    """Raised when a paginated fetch would be truncated.
+
+    Payroll is computed from these rows, so a silently short answer
+    underpays people. Failing loudly is always better here.
+    """
+    pass
+
+
 def _load_persisted_pat() -> Optional[str]:
     """Read the latest rolling refresh token from goldman.hubstaff_tokens."""
     try:
@@ -124,6 +133,11 @@ def _persist_rotation(new_pat: Optional[str],
 
 class HubstaffClient:
     """Single thin client. One per process is enough."""
+
+    # Safety ceiling on any paginated fetch. At 500 rows/page this is far
+    # more than a real payroll window needs; hitting it means something is
+    # wrong (a runaway cursor), and we raise rather than truncate.
+    MAX_PAGES = 200
 
     def __init__(self, *, pat: Optional[str] = None,
                  org_id: Optional[str] = None):
@@ -307,14 +321,27 @@ class HubstaffClient:
         if project_ids:
             params["project_ids[]"] = [str(p) for p in project_ids]
         out: list = []
-        # Paginate.
+        # Paginate. The v2 cursor key is `next_page_start_id` (same as
+        # team_payments); reading `next_id` here silently capped every
+        # result at one page of 500 rows, so any window big enough to
+        # exceed that returned a partial answer with no error -- a month
+        # of payroll came back roughly a third short. Absence of the
+        # cursor is the ONLY correct stop condition: a short page can
+        # still be followed by more.
+        seen_pages = 0
         while True:
             data = self._get(f"/organizations/{oid}/activities/daily", params)
             rows = data.get("daily_activities", []) or []
             out.extend(rows)
             pagination = data.get("pagination") or {}
-            next_id = pagination.get("next_id")
-            if not next_id or len(rows) < params["page_limit"]:
+            next_id = pagination.get("next_page_start_id")
+            seen_pages += 1
+            if not next_id:
                 break
+            if seen_pages >= self.MAX_PAGES:
+                raise HubstaffPaginationError(
+                    f"activities/daily exceeded {self.MAX_PAGES} pages for "
+                    f"{start}..{stop}; refusing to return a partial result"
+                )
             params["page_start_id"] = next_id
         return out
