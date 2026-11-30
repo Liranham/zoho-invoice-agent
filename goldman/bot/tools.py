@@ -253,14 +253,13 @@ TOOL_SCHEMAS = [
     {
         "name": "notify_liran",
         "description": (
-            "Send Liran a Telegram message AS GOLDMAN and record it in Goldman's "
-            "conversation memory, so a later reply ('send it', 'yes', 'send the "
-            "Gilad invoice') is understood in context. Optionally pin the "
-            "Telegram session to a company via `entity` (seo/amzg) so the "
+            "Tell Liran something AS GOLDMAN: the notice appears in Goldman's "
+            "chat in Liran's Crew panel (not Telegram) and is recorded in "
+            "Goldman's conversation memory, so a later reply ('send it', 'yes', "
+            "'send the Gilad invoice') is understood in context. Optionally pin "
+            "the conversation to a company via `entity` (seo/amzg) so the "
             "follow-up resolves to the right Zoho org. ALWAYS use this for "
-            "autonomous/scheduled Telegram updates Liran might reply to — never "
-            "post via the raw Bot API for those, or Goldman won't remember "
-            "sending the message and will lose the thread."
+            "autonomous/scheduled updates Liran might reply to."
         ),
         "input_schema": {
             "type": "object",
@@ -1242,6 +1241,58 @@ def _mark_invoice_paid(ctx, args) -> str:
     return _zoho_guardrail("mark_invoice_paid", ctx, args, work)
 
 
+# The Crew panel's conversation with Goldman: ask_goldman calls from the panel
+# use channel "crew", so notices recorded in this session are part of the same
+# thread and a reply in the panel keeps the context.
+CREW_FRONT_DOOR = "claude_code"
+CREW_CHANNEL = "claude-ai-crew"
+CREW_NOTICE_MARK = "crew_notice"
+
+
+def crew_session_id(now=None) -> str:
+    from datetime import datetime
+    return f"{CREW_FRONT_DOOR}-{CREW_CHANNEL}-{(now or datetime.utcnow()):%Y%m%d}"
+
+
+def _notify_liran_in_crew(ctx, text: str, entity) -> str:
+    """Record a notice for Liran's Crew panel: the panel collects it with the
+    crew_notices tool and shows it in Goldman's chat."""
+    from goldman_db.bot_sessions import BotSessionRepository
+    from goldman_db.conversation_turns import ConversationTurnRepository
+    from goldman_db.entities import EntityRepository
+
+    try:
+        bot_sessions = BotSessionRepository(ctx.conn)
+        sess = bot_sessions.get_or_create(
+            front_door=CREW_FRONT_DOOR, chat_id=CREW_CHANNEL,
+            default_entity=(entity or "amzg"), session_id=crew_session_id(),
+        )
+        if entity:
+            bot_sessions.set_current_entity(CREW_FRONT_DOOR, CREW_CHANNEL, entity)
+        ent = EntityRepository(ctx.conn).get_by_slug(entity) if entity else None
+        ConversationTurnRepository(ctx.conn).insert(
+            entity_id=(ent.id if ent else None),
+            session_id=sess.session_id,
+            front_door=CREW_NOTICE_MARK, role="assistant", text=text,
+        )
+    except Exception as e:
+        return f"notify_liran error: could not record the notice for Liran's Crew panel: {e}"
+    pin = f" (pinned to {entity})" if entity else ""
+    return f"Recorded for Liran: it shows in Goldman's chat in his Crew panel{pin}."
+
+
+def crew_notices(conn, since_iso: str, limit: int = 20) -> list:
+    """Goldman's notices newer than `since_iso`, oldest first, for the Crew panel."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id::text, text, created_at FROM goldman.conversation_turns "
+            "WHERE front_door = %s AND role = 'assistant' AND created_at > %s "
+            "ORDER BY created_at LIMIT %s",
+            (CREW_NOTICE_MARK, since_iso, limit),
+        )
+        return [{"id": r[0], "text": r[1], "at": r[2].isoformat()} for r in cur.fetchall()]
+
+
 def _notify_liran(ctx, args) -> str:
     """Send Liran a Telegram message AS GOLDMAN and record it in Goldman's
     conversation memory, so that when Liran replies ('send it', 'yes',
@@ -1257,6 +1308,13 @@ def _notify_liran(ctx, args) -> str:
     entity = args.get("entity") or None
 
     import os
+
+    # Liran's decision (2026-11-30): Goldman's notices live in his chat in the
+    # Crew panel, not on Telegram. GOLDMAN_NOTIFY_CHANNEL=telegram brings the
+    # old path back.
+    if os.getenv("GOLDMAN_NOTIFY_CHANNEL", "crew").lower() != "telegram":
+        return _notify_liran_in_crew(ctx, text, entity)
+
     from datetime import datetime
 
     token = os.getenv("GOLDMAN_TELEGRAM_BOT_TOKEN", "")

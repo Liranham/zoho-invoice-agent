@@ -85,6 +85,10 @@ TOOLS = [
                     "description": "Scope when obvious from the question; otherwise 'all'.",
                     "default": "all",
                 },
+                "channel_id": {
+                    "type": "string",
+                    "description": "Optional conversation thread; Liran's Crew panel uses 'crew'.",
+                },
             },
             "required": ["question"],
         },
@@ -409,15 +413,24 @@ TOOLS = [
         },
     },
     {
+        "name": "crew_notices",
+        "description": (
+            "For Liran's Crew panel: Goldman's notices to Liran newer than `since` "
+            "(ISO time), oldest first, as JSON [{id, text, at}]. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"since": {"type": "string", "description": "ISO 8601 time; notices after it"}},
+            "required": ["since"],
+        },
+    },
+    {
         "name": "notify_liran",
         "description": (
-            "Send Liran a Telegram message AS GOLDMAN and record it in Goldman's "
-            "conversation memory, so a later reply ('send it', 'yes', 'send the "
-            "Gilad invoice') is understood in context. Optionally pin the "
-            "Telegram session to a company via `entity` (seo/amzg). ALWAYS use "
-            "this for autonomous/scheduled Telegram updates Liran might reply to "
-            "— never post via the raw Bot API for those, or Goldman won't "
-            "remember sending the message and will lose the thread."
+            "Tell Liran something AS GOLDMAN: it shows in Goldman's chat in "
+            "Liran's Crew panel (not Telegram) and is recorded in Goldman's "
+            "conversation memory, so a later reply is understood in context. "
+            "Optionally pin the conversation to a company via `entity` (seo/amzg)."
         ),
         "inputSchema": {
             "type": "object",
@@ -699,6 +712,15 @@ def _run_tool(name: str, arguments: dict) -> str:
             entity_slug=entity,
         )
         return result["answer"]
+
+    if name == "crew_notices":
+        import json as _json
+        from goldman.bot.tools import crew_notices
+        since = (arguments.get("since") or "").strip()
+        if not since:
+            raise ValueError("since is required")
+        with app_conn() as conn:
+            return _json.dumps(crew_notices(conn, since))
 
     if name == "who":
         with app_conn() as conn:

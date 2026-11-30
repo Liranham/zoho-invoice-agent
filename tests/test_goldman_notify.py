@@ -32,6 +32,7 @@ def _patch_repos(monkeypatch):
 
 
 def test_notify_liran_sends_and_records_assistant_turn(monkeypatch):
+    monkeypatch.setenv("GOLDMAN_NOTIFY_CHANNEL", "telegram")  # the old path, kept behind a switch
     monkeypatch.setenv("GOLDMAN_TELEGRAM_BOT_TOKEN", "tok")
     monkeypatch.setenv("GOLDMAN_TELEGRAM_CHAT_ID", "7884172049")
     sent, bot_sessions, turns = _patch_repos(monkeypatch)
@@ -61,6 +62,7 @@ def test_notify_liran_requires_text(monkeypatch):
 
 
 def test_notify_liran_errors_without_credentials(monkeypatch):
+    monkeypatch.setenv("GOLDMAN_NOTIFY_CHANNEL", "telegram")
     monkeypatch.delenv("GOLDMAN_TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("GOLDMAN_TELEGRAM_CHAT_ID", raising=False)
     out = execute_tool(ctx=MagicMock(), name="notify_liran", arguments={"text": "hi"})
