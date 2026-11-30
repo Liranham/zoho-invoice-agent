@@ -1246,7 +1246,10 @@ def _mark_invoice_paid(ctx, args) -> str:
 # thread and a reply in the panel keeps the context.
 CREW_FRONT_DOOR = "claude_code"
 CREW_CHANNEL = "claude-ai-crew"
-CREW_NOTICE_MARK = "crew_notice"
+# Notices share the panel's thread (front door claude_code) so replies keep the
+# context; this tag at the start of the text tells them apart from Goldman's
+# answers. The database only allows its existing front doors.
+CREW_NOTICE_TAG = "[notice] "
 
 
 def crew_session_id(now=None) -> str:
@@ -1273,7 +1276,7 @@ def _notify_liran_in_crew(ctx, text: str, entity) -> str:
         ConversationTurnRepository(ctx.conn).insert(
             entity_id=(ent.id if ent else None),
             session_id=sess.session_id,
-            front_door=CREW_NOTICE_MARK, role="assistant", text=text,
+            front_door=CREW_FRONT_DOOR, role="assistant", text=CREW_NOTICE_TAG + text,
         )
     except Exception as e:
         return f"notify_liran error: could not record the notice for Liran's Crew panel: {e}"
@@ -1286,11 +1289,15 @@ def crew_notices(conn, since_iso: str, limit: int = 20) -> list:
     with conn.cursor() as cur:
         cur.execute(
             "SELECT id::text, text, created_at FROM goldman.conversation_turns "
-            "WHERE front_door = %s AND role = 'assistant' AND created_at > %s "
+            "WHERE front_door = %s AND role = 'assistant' AND session_id LIKE %s "
+            "AND left(text, %s) = %s AND created_at > %s "
             "ORDER BY created_at LIMIT %s",
-            (CREW_NOTICE_MARK, since_iso, limit),
+            (CREW_FRONT_DOOR, f"{CREW_FRONT_DOOR}-{CREW_CHANNEL}-%", len(CREW_NOTICE_TAG), CREW_NOTICE_TAG, since_iso, limit),
         )
-        return [{"id": r[0], "text": r[1], "at": r[2].isoformat()} for r in cur.fetchall()]
+        return [
+            {"id": r[0], "text": r[1][len(CREW_NOTICE_TAG):], "at": r[2].isoformat()}
+            for r in cur.fetchall()
+        ]
 
 
 def _notify_liran(ctx, args) -> str:

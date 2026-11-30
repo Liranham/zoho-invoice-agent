@@ -40,8 +40,8 @@ def test_notice_is_recorded_for_crew_and_not_texted(monkeypatch):
     assert "crew panel" in out.lower()
     assert "telegram" not in sent
     kwargs = turns.insert.call_args.kwargs
-    assert kwargs["front_door"] == "crew_notice" and kwargs["role"] == "assistant"
-    assert kwargs["text"] == "INV-22 is ready"
+    assert kwargs["front_door"] == "claude_code" and kwargs["role"] == "assistant"
+    assert kwargs["text"] == "[notice] INV-22 is ready"
     assert kwargs["session_id"].startswith("claude_code-claude-ai-crew-")
     bot_sessions.set_current_entity.assert_called_once_with("claude_code", "claude-ai-crew", "seo")
 
@@ -63,8 +63,9 @@ def test_telegram_path_still_available_by_switch(monkeypatch):
 def test_crew_notices_reads_newer_notices_oldest_first():
     conn = MagicMock()
     cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchall.return_value = [("1", "First", datetime(2026, 11, 30, 9)), ("2", "Second", datetime(2026, 11, 30, 10))]
+    cur.fetchall.return_value = [("1", "[notice] First", datetime(2026, 11, 30, 9)), ("2", "[notice] Second", datetime(2026, 11, 30, 10))]
     rows = tools.crew_notices(conn, "2026-11-30T08:00:00Z")
-    assert [r["text"] for r in rows] == ["First", "Second"]
+    assert [r["text"] for r in rows] == ["First", "Second"]  # tag removed for the panel
     sql, params = cur.execute.call_args.args
-    assert "front_door = %s" in sql and params[0] == "crew_notice" and params[1] == "2026-11-30T08:00:00Z"
+    assert params[0] == "claude_code" and params[1] == "claude_code-claude-ai-crew-%"
+    assert params[3] == "[notice] " and params[4] == "2026-11-30T08:00:00Z"
